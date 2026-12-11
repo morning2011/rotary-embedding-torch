@@ -95,6 +95,76 @@ def test_interpolating_sequence_positions():
     freqs = rotary_emb(torch.arange(1024))
     assert freqs.shape[0] == 1024
 
+# position cache reuse / isolation
+
+def test_axial_offset_does_not_pollute_sequence_freqs():
+    # axial frequencies with an offset used to be written into the 1d frequency cache
+    # subsequent plain sequences would then silently use shifted positions
+
+    rotary_emb = RotaryEmbedding(dim = 16)
+
+    rotary_emb.get_axial_freqs(16, offsets = (5,))
+
+    after = rotary_emb(torch.arange(8), seq_len = 8)
+    fresh = RotaryEmbedding(dim = 16)(torch.arange(8), seq_len = 8)
+
+    assert torch.equal(after, fresh)
+
+def test_axial_offset_ignores_warm_sequence_cache():
+    # if a plain sequence warmed the cache first, the offset axial request used to return cached
+    # (unshifted) frequencies instead of the offset ones
+
+    rotary_emb = RotaryEmbedding(dim = 16)
+    rotary_emb(torch.arange(16), seq_len = 16)
+
+    freqs = rotary_emb.get_axial_freqs(8, offsets = (5,))
+    fresh = RotaryEmbedding(dim = 16).get_axial_freqs(8, offsets = (5,))
+
+    assert torch.equal(freqs, fresh)
+
+def test_sequence_freqs_ignore_previous_arbitrary_positions():
+    rotary_emb = RotaryEmbedding(dim = 16)
+    rotary_emb(torch.arange(16), seq_len = 16)
+
+    freqs = rotary_emb(torch.arange(8) + 100)
+    fresh = RotaryEmbedding(dim = 16)(torch.arange(8) + 100)
+
+    assert torch.equal(freqs, fresh)
+
+def test_axial_respects_offsets_and_interpolation():
+    # each axis offset and the interpolation factor must independently take effect
+
+    plain = RotaryEmbedding(dim = 16)
+    shifted = RotaryEmbedding(dim = 16)
+    interpolated = RotaryEmbedding(dim = 16, interpolate_factor = 2.)
+
+    base = plain.get_axial_freqs(8)
+    offset_a = plain.get_axial_freqs(8, offsets = (3,))
+    interp = interpolated.get_axial_freqs(8)
+
+    assert not torch.equal(base, offset_a)
+    assert not torch.equal(base, interp)
+
+    # offset on one axis is equivalent to explicitly rotating that axis's positions
+    expected = plain(torch.arange(8) + 3, seq_len = 8)
+    assert torch.equal(offset_a, expected)
+
+def test_repeated_calls_are_stable_across_modes():
+    rotary_emb = RotaryEmbedding(dim = 16)
+    t = torch.randn(1, 4, 8, 32)
+
+    first = rotary_emb.rotate_queries_or_keys(t)
+
+    rotary_emb.get_axial_freqs(8, offsets = (4,))
+    rotary_emb(torch.arange(8) + 2)
+
+    second = rotary_emb.rotate_queries_or_keys(t)
+
+    fresh = RotaryEmbedding(dim = 16).rotate_queries_or_keys(t)
+
+    assert torch.equal(first, fresh)
+    assert torch.equal(second, fresh)
+
 # fused flash attention tests
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = 'CUDA not available')

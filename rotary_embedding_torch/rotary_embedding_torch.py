@@ -134,6 +134,9 @@ class RotaryEmbedding(Module):
         self.register_buffer('cached_freqs', torch.zeros(cache_max_seq_len, dim), persistent = False)
         self.cached_freqs_seq_len = 0
 
+        # memo of expected standard position tensors, used to validate whether the frequency cache is applicable
+        self._standard_pos_memo = {}
+
         self.freqs = nn.Parameter(freqs, requires_grad = learned_freq)
 
         self.learned_freq = learned_freq
@@ -180,6 +183,35 @@ class RotaryEmbedding(Module):
 
         return (torch.arange(seq_len, device = device, dtype = dtype) + offset) / self.interpolate_factor
 
+    def compute_freqs(self, t: Tensor):
+        freqs = self.freqs
+        freqs = einsum('..., f -> ... f', t.type(freqs.dtype), freqs)
+        return repeat(freqs, '... n -> ... (n r)', r = 2)
+
+    def matches_standard_positions(self, t: Tensor, seq_len, offset = 0):
+        # the frequency cache stores contiguous positions starting at zero
+        # only valid to use / populate it when the incoming positions are exactly those
+
+        if not exists(seq_len) or t.ndim != 1 or t.shape[0] != seq_len:
+            return False
+
+        if is_tensor(offset):
+            offset = offset.item()
+
+        dtype = t.dtype if t.is_floating_point() else self.cached_freqs.dtype
+
+        memo_key = (seq_len, offset, dtype, self.interpolate_factor, t.device)
+
+        expected = self._standard_pos_memo.get(memo_key)
+        if not exists(expected) or expected.device != t.device:
+            if len(self._standard_pos_memo) >= 64:
+                self._standard_pos_memo.clear()
+
+            expected = self.get_seq_pos(seq_len, device = t.device, dtype = dtype, offset = offset)
+            self._standard_pos_memo[memo_key] = expected
+
+        return torch.equal(t.to(dtype), expected)
+
     def rotate_queries_or_keys(self, t, seq_dim = None, offset = 0, scale = None, inverse = False):
         seq_dim = default(seq_dim, self.default_seq_dim)
 
@@ -189,7 +221,7 @@ class RotaryEmbedding(Module):
 
         seq = self.get_seq_pos(seq_len, device = device, dtype = dtype, offset = offset)
 
-        freqs = self.forward(seq, seq_len = seq_len, offset = offset)
+        freqs = self.forward(seq, seq_len = seq_len, offset = offset, assume_standard_positions = True)
 
         if seq_dim == -3:
             freqs = rearrange(freqs, 'n d -> n 1 d')
@@ -226,8 +258,8 @@ class RotaryEmbedding(Module):
 
         seq = self.get_seq_pos(seq_len, dtype = dtype, device = device)
 
-        freqs = self.forward(seq, seq_len = seq_len)
-        scale = self.get_scale(seq, seq_len = seq_len).to(dtype)
+        freqs = self.forward(seq, seq_len = seq_len, assume_standard_positions = True)
+        scale = self.get_scale(seq, seq_len = seq_len, assume_standard_positions = True).to(dtype)
 
         if seq_dim == -3:
             freqs = rearrange(freqs, 'n d -> n 1 d')
@@ -245,14 +277,16 @@ class RotaryEmbedding(Module):
         self,
         t: Tensor,
         seq_len: int | None = None,
-        offset = 0
+        offset = 0,
+        assume_standard_positions = False
     ):
         assert self.use_xpos
 
         should_cache = (
             self.cache_if_possible and
             exists(seq_len) and
-            (offset + seq_len) <= self.cache_max_seq_len
+            (offset + seq_len) <= self.cache_max_seq_len and
+            (assume_standard_positions or self.matches_standard_positions(t, seq_len, offset = offset))
         )
 
         if (
@@ -301,15 +335,25 @@ class RotaryEmbedding(Module):
             offset = 0
             if exists(offsets):
                 offset = offsets[ind]
+                if is_tensor(offset):
+                    offset = offset.item()
 
             if self.freqs_for == 'pixel':
                 pos = torch.linspace(-1, 1, steps = dim, device = self.device)
             else:
                 pos = torch.arange(dim, device = self.device)
 
-            pos = pos + offset
+            # offset and interpolation must be applied exactly as for 1d sequences
+            # while the resulting positions must never populate / read the 1d frequency cache
 
-            freqs = self.forward(pos, seq_len = dim)
+            pos = (pos + offset) / self.interpolate_factor
+
+            # only the unsifted, uninterpolated axis positions coincide with the cached 1d positions
+            # any sifted axis must be computed fresh so it neither reads nor pollutes the 1d cache
+
+            assume_standard = offset == 0
+
+            freqs = self.forward(pos, seq_len = dim, assume_standard_positions = assume_standard)
 
             all_axis = [None] * len(dims)
             all_axis[ind] = Colon
@@ -327,14 +371,23 @@ class RotaryEmbedding(Module):
         self,
         t: Tensor,
         seq_len: int | None = None,
-        offset = 0
+        offset = 0,
+        assume_standard_positions = False
     ):
-        should_cache = (
+        # the frequency cache is only valid for the standard contiguous sequence positions
+        # any other positions (e.g. axial offsets) must be computed directly and must not populate it
+
+        cacheable = (
             self.cache_if_possible and
             not self.learned_freq and
             exists(seq_len) and
             self.freqs_for != 'pixel' and
             (offset + seq_len) <= self.cache_max_seq_len
+        )
+
+        should_cache = cacheable and (
+            assume_standard_positions or
+            self.matches_standard_positions(t, seq_len, offset = offset)
         )
 
         if (
@@ -344,10 +397,7 @@ class RotaryEmbedding(Module):
         ):
             return self.cached_freqs[offset:(offset + seq_len)].detach()
 
-        freqs = self.freqs
-
-        freqs = einsum('..., f -> ... f', t.type(freqs.dtype), freqs)
-        freqs = repeat(freqs, '... n -> ... (n r)', r = 2)
+        freqs = self.compute_freqs(t)
 
         if should_cache and offset == 0:
             self.cached_freqs[:seq_len] = freqs.detach()
