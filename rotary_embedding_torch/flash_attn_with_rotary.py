@@ -563,7 +563,10 @@ def get_flash_attention_fused(force_reference = False):
                 if rotary_pos_emb.ndim > 2:
                     rotary_pos_emb = rearrange(rotary_pos_emb, '... d -> (...) d')
 
-                padded_freqs = torch.zeros((seq_len_q, rotary_pos_emb.shape[-1]), device = device, dtype = dtype)
+                # keep the precision of the computed frequencies (float32),
+                # not the query dtype: padding in fp16/bf16 would quantize
+                # long-sequence phases before the rotation is applied
+                padded_freqs = torch.zeros((seq_len_q, rotary_pos_emb.shape[-1]), device = device, dtype = rotary_pos_emb.dtype)
                 padded_freqs[rotary_pos_emb_indices] = rotary_pos_emb
                 rotary_pos_emb = padded_freqs
 

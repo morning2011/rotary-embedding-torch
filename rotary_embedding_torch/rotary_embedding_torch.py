@@ -63,15 +63,28 @@ def apply_rotary_emb(
 
     assert rot_dim <= t.shape[-1], f'feature dimension {t.shape[-1]} is not of sufficient size to rotate in all the positions {rot_dim}'
 
+    # all trigonometry and rotation arithmetic happens in at least float32.
+    # in fp16/bf16 the cos/sin values and the fused multiply adds accumulate
+    # rounding error far beyond the caller's input rounding noise, so the
+    # rotated output is cast back to the caller's dtype only at the very end.
+    compute_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+
     # Split t into three parts: left, middle (to be transformed), and right
     t_left = t[..., :start_index]
-    t_middle = t[..., start_index:end_index]
+    t_middle = t[..., start_index:end_index].to(compute_dtype)
     t_right = t[..., end_index:]
 
     # inverse rotation
 
     if inverse:
         freqs = -freqs
+
+    freqs = freqs.to(compute_dtype)
+
+    if not is_tensor(scale):
+        scale = tensor(scale, device = t.device, dtype = compute_dtype)
+    else:
+        scale = scale.to(compute_dtype)
 
     # Apply rotary embeddings without modifying t in place
     t_transformed = (t_middle * freqs.cos() * scale) + (rotate_half(t_middle) * freqs.sin() * scale)
@@ -178,7 +191,13 @@ class RotaryEmbedding(Module):
         device = default(device, self.device)
         dtype = default(dtype, self.cached_freqs.dtype)
 
-        return (torch.arange(seq_len, device = device, dtype = dtype) + offset) / self.interpolate_factor
+        # positions must always be enumerated in at least float32 precision.
+        # bf16 cannot represent consecutive integers past 256 and fp16 past
+        # 2048, so an arange in those dtypes collapses adjacent positions at
+        # long sequence lengths, making every later token share one rotation.
+        compute_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+
+        return (torch.arange(seq_len, device = device, dtype = compute_dtype) + offset) / self.interpolate_factor
 
     def rotate_queries_or_keys(self, t, seq_dim = None, offset = 0, scale = None, inverse = False):
         seq_dim = default(seq_dim, self.default_seq_dim)
@@ -207,8 +226,8 @@ class RotaryEmbedding(Module):
         if self.use_xpos:
             seq = self.get_seq_pos(k_len, dtype = dtype, device = device)
 
-            q_scale = self.get_scale(seq[-q_len:]).type(dtype)
-            k_scale = self.get_scale(seq).type(dtype)
+            q_scale = self.get_scale(seq[-q_len:])
+            k_scale = self.get_scale(seq)
 
         rotated_q = self.rotate_queries_or_keys(q, seq_dim = seq_dim, scale = q_scale, offset = k_len - q_len + offset)
         rotated_k = self.rotate_queries_or_keys(k, seq_dim = seq_dim, scale = k_scale ** -1)
@@ -227,7 +246,7 @@ class RotaryEmbedding(Module):
         seq = self.get_seq_pos(seq_len, dtype = dtype, device = device)
 
         freqs = self.forward(seq, seq_len = seq_len)
-        scale = self.get_scale(seq, seq_len = seq_len).to(dtype)
+        scale = self.get_scale(seq, seq_len = seq_len)
 
         if seq_dim == -3:
             freqs = rearrange(freqs, 'n d -> n 1 d')
@@ -264,8 +283,12 @@ class RotaryEmbedding(Module):
 
         scale = 1.
         if self.use_xpos:
+            # xpos exponents and powers are computed in float32 so that long
+            # sequence positions do not lose their scaling in low precision
+            t = t.to(torch.float32)
+
             power = (t - len(t) // 2) / self.scale_base
-            scale = self.scale ** rearrange(power, 'n -> n 1')
+            scale = self.scale.to(torch.float32) ** rearrange(power, 'n -> n 1')
             scale = repeat(scale, 'n d -> n (d r)', r = 2)
 
         if should_cache and offset == 0:
@@ -345,6 +368,10 @@ class RotaryEmbedding(Module):
             return self.cached_freqs[offset:(offset + seq_len)].detach()
 
         freqs = self.freqs
+
+        # promote low precision positions to float32 before the outer product;
+        # adjacent long-sequence positions are indistinguishable in fp16/bf16
+        t = t.to(torch.float32) if t.dtype in (torch.float16, torch.bfloat16) else t
 
         freqs = einsum('..., f -> ... f', t.type(freqs.dtype), freqs)
         freqs = repeat(freqs, '... n -> ... (n r)', r = 2)
